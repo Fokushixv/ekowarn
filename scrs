@@ -1,0 +1,1267 @@
+from operator import add
+import discord
+from discord import app_commands
+from discord import app_commands
+from discord.ext import commands
+from discord.ext.commands import cooldown, BucketType
+from discord.ui import View, Button
+import random
+import json
+import os
+import asyncio
+import time
+import datetime
+from typing import Optional
+import json
+import os
+from discord import app_commands
+
+EKONOMIA_CHANNEL_ID = 1493397076858372278
+WARNY_CHANNEL_ID = 1493606831405137963
+
+# ⚙️ KONFIGURACJA
+intents = discord.Intents.default()
+intents.message_content = True
+intents.members = True
+WARNS_FILE = "warns.json"
+
+def load_warns():
+    if not os.path.exists(WARNS_FILE):
+        return {}
+    with open(WARNS_FILE, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+def save_warns(data):
+    with open(WARNS_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=4)
+
+bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
+DATA_FILE = "economy.json"
+
+roles_config = {
+    "Asystentka": {"price": 20000, "daily": 3000, "bonus_multiplier": 0.08},
+    "Korposzczur": {"price": 50000, "daily": 6000, "bonus_multiplier": 0.10},
+    "Menedżerka": {"price": 80000, "daily": 9000, "bonus_multiplier": 0.13}
+}
+
+# 📂 BAZA DANYCH
+def load_data():
+    if not os.path.exists(DATA_FILE): return {}
+    with open(DATA_FILE, "r") as f:
+        try: return json.load(f)
+        except: return {}
+
+def save_data(data_to_save):
+    with open(DATA_FILE, "w") as f:
+        json.dump(data_to_save, f, indent=4)
+
+data = load_data()
+
+def get_user(user_id):
+    uid = str(user_id)
+    if uid not in data:
+        data[uid] = {"wallet": 0, "bank": 0, "inventory": {}, "xp": 0, "level": 1, "last_daily": 0}
+    if isinstance(data[uid]["inventory"], list): # Konwersja starego formatu
+        data[uid]["inventory"] = {}
+    return data[uid]
+
+def check_item(user_id, item_name):
+    u = get_user(user_id)
+    if item_name in u["inventory"]:
+        if time.time() < u["inventory"][item_name]:
+            return True
+        else:
+            del u["inventory"][item_name]
+            save_data(data)
+    return False
+
+# ================= WIDOKI UI =================
+
+class Warny:
+    def __init__(self, filename="warns.json"):
+        self.filename = filename
+        self.data = self.load_warns()
+
+    def load_warns(self):
+        if not os.path.exists(self.filename):
+            return {}
+        with open(self.filename, "r", encoding="utf-8") as f:
+            try:
+                return json.load(f)
+            except:
+                return {}
+
+    def save_warns(self):
+        with open(self.filename, "w", encoding="utf-8") as f:
+            json.dump(self.data, f, indent=4)
+
+    async def add_warn(self, interaction: discord.Interaction, member: discord.Member, punkty: int, powod: str):
+        u_id = str(member.id)
+        self.data[u_id] = self.data.get(u_id, 0) + punkty
+        self.save_warns()
+
+        total = self.data[u_id]
+        kara_info = "Brak (Poniżej progów)"
+
+        # LOGIKA PROGÓW (16 pkt = Mute, 25 pkt = Ban)
+        if total >= 25:
+            kara_info = "🔨 **ZBANOWANY** (Limit 25 pkt)"
+            try:
+                await member.ban(reason=f"Warny: {total} pkt. Powód: {powod}")
+            except:
+                kara_info = "⚠️ Błąd: Brak uprawnień do bana"
+        elif total >= 16:
+            kara_info = "⏳ **WYCISZONY** (Mute 24h)"
+            try:
+                await member.timeout(discord.utils.utcnow() + datetime.timedelta(days=1), reason="16 pkt warnów")
+            except:
+                kara_info = "⚠️ Błąd: Brak uprawnień do mute"
+                
+        # TWÓJ ŁADNY EMBED
+        emb = discord.Embed(title="⚠️ Nadano Ostrzeżenie", color=0xff0000)
+        emb.set_thumbnail(url=member.display_avatar.url)
+        emb.add_field(name="👤 Użytkownik", value=member.mention, inline=True)
+        emb.add_field(name="📊 Punkty", value=f"**+{punkty}** (Suma: **{total}**)", inline=True)
+        emb.add_field(name="📝 Powód", value=f"```{powod}```", inline=False)
+        emb.add_field(name="🛡️ Status Kary", value=kara_info, inline=False)
+        emb.add_field(name="📜 Progi Kar", value="• **16 pkt**: Mute (24h)\n• **25 pkt**: Stały Ban", inline=False)
+        emb.set_footer(text=f"Moderator: {interaction.user.name}")
+
+        # --- WYSYŁKA NA KANAŁ---
+        # interaction.guild nigdy nie będzie None w komendzie slash na serwerze
+        if interaction.guild:
+            channel = interaction.guild.get_channel(WARNY_CHANNEL_ID)
+            
+            # Sprawdzamy czy kanał istnieje i czy można na nim pisać (TextChannel)
+            if isinstance(channel, discord.TextChannel):
+                await channel.send(embed=emb)
+                await interaction.response.send_message(f"✅ Log wysłany na {channel.mention}", ephemeral=True)
+            else:
+                # Jeśli kanał to nie TextChannel, wysyłamy tutaj
+                await interaction.response.send_message(embed=emb)
+        
+        await interaction.response.send_message(embed=emb)
+
+# PAMIĘTAJ: To musi być pod klasą (przy lewej krawędzi)
+warn_system = Warny("warns.json")
+
+class BlackjackView(discord.ui.View):
+    def __init__(self, ctx, amount, user_data):
+        super().__init__(timeout=60)
+        self.ctx = ctx
+        self.amount = amount
+        self.user_data = user_data
+        # Talia: 2-9, trzy dziesiątki (dla J, Q, K) i As (11)
+        self.deck = [2, 3, 4, 5, 6, 7, 8, 9, 10, 10, 10, 10, 11] * 4
+        self.player_hand = [self.draw_card(), self.draw_card()]
+        self.dealer_hand = [self.draw_card(), self.draw_card()]
+        self.game_over = False # Ważne: zmieniona nazwa, by nie gryzła się z discord.py
+
+    def draw_card(self):
+        return random.choice(self.deck)
+
+    def calculate_score(self, hand):
+        score = sum(hand)
+        # Logika Asa: jeśli mamy powyżej 21, traktuj Asy (11) jako 1
+        temp_hand = hand.copy()
+        while score > 21 and 11 in temp_hand:
+            temp_hand[temp_hand.index(11)] = 1
+            score = sum(temp_hand)
+        return score
+
+    def create_embed(self, title="🃏 Stół do Blackjacka", color=0x3498db):
+        p_score = self.calculate_score(self.player_hand)
+        d_score = self.calculate_score(self.dealer_hand)
+        
+        # Mapa emoji dla kart
+        card_map = {
+            2: "2️⃣", 3: "3️⃣", 4: "4️⃣", 5: "5️⃣", 6: "6️⃣", 7: "7️⃣", 
+            8: "8️⃣", 9: "9️⃣", 10: "🔟", 11: "🅰️"
+        }
+
+        def format_hand(hand, hide_last=False):
+            if hide_last:
+                return f"{card_map.get(hand[0], '🃏')} ❓"
+            return " ".join([card_map.get(c, '🃏') for c in hand])
+
+        emb = discord.Embed(
+            title=title, 
+            description=f"Obstawiona kwota: **{self.amount:,} 💰**",
+            color=color
+        )
+        
+        # Status gracza
+        p_status = "✅" if p_score <= 21 else "💥"
+        emb.add_field(
+            name=f"👤 Twoje Karty {p_status}", 
+            value=f"{format_hand(self.player_hand)}\nSuma punktów: **{p_score}**", 
+            inline=True
+        )
+        
+        # Status krupiera
+        if not self.game_over:
+            d_val = f"{format_hand(self.dealer_hand, True)}\nSuma: **?**"
+            d_name = "🕵️ Krupier"
+        else:
+            d_status = "✅" if d_score <= 21 else "💥"
+            d_val = f"{format_hand(self.dealer_hand)}\nSuma punktów: **{d_score}**"
+            d_name = f"🕵️ Krupier {d_status}"
+
+        emb.add_field(name=d_name, value=d_val, inline=True)
+        
+        emb.set_footer(text="Decyduj szybko! Masz 60 sekund.")
+        emb.timestamp = discord.utils.utcnow()
+        return emb
+
+    @discord.ui.button(label="Dobierz (Hit)", style=discord.ButtonStyle.green, emoji="➕")
+    async def hit(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.ctx.author.id:
+            return await interaction.response.send_message("❌ To nie Twoja sesja gry!", ephemeral=True)
+
+        self.player_hand.append(self.draw_card())
+        score = self.calculate_score(self.player_hand)
+
+        if score > 21:
+            self.game_over = True
+            self.clear_items()
+            await interaction.response.edit_message(embed=self.create_embed("💥 Fura! Przekroczyłeś 21.", 0xe74c3c), view=self)
+        else:
+            await interaction.response.edit_message(embed=self.create_embed(), view=self)
+
+    @discord.ui.button(label="Pasuj (Stand)", style=discord.ButtonStyle.grey, emoji="✋")
+    async def stand(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.ctx.author.id:
+            return await interaction.response.send_message("❌ To nie Twoja sesja gry!", ephemeral=True)
+
+        self.game_over = True
+        self.clear_items()
+        
+        # AI Krupiera: dobiera karty, dopóki ma mniej niż 17 punktów
+        while self.calculate_score(self.dealer_hand) < 17:
+            self.dealer_hand.append(self.draw_card())
+
+        p_score = self.calculate_score(self.player_hand)
+        d_score = self.calculate_score(self.dealer_hand)
+
+        # Logika rozstrzygnięcia
+        if d_score > 21:
+            win_amt = self.amount * 2
+            self.user_data["wallet"] += win_amt
+            title, col = f"🎉 Krupier przekroczył 21! Wygrałeś {win_amt:,} 💰", 0x2ecc71
+        elif p_score > d_score:
+            win_amt = self.amount * 2
+            self.user_data["wallet"] += win_amt
+            title, col = f"🏆 Wyższa suma! Wygrałeś {win_amt:,} 💰", 0x2ecc71
+        elif p_score < d_score:
+            title, col = "❌ Krupier wygrał. Spróbuj szczęścia ponownie!", 0xe74c3c
+        else:
+            self.user_data["wallet"] += self.amount
+            title, col = "🤝 Remis! Odzyskujesz swoją stawkę.", 0x95a5a6
+
+        save_data(data)
+        await interaction.response.edit_message(embed=self.create_embed(title, col), view=self)
+
+class SlotsView(View):
+    def __init__(self, amount, user_id):
+        super().__init__(timeout=60)
+        self.amount = amount
+        self.user_id = user_id
+
+    @discord.ui.button(label="🎰 ZAKRĘĆ", style=discord.ButtonStyle.danger)
+    async def spin(self, interaction, button):
+        if interaction.user.id != self.user_id:
+            return await interaction.response.send_message("❌ To nie Twoja gra!", ephemeral=True)
+        
+        user = get_user(self.user_id)
+        if user["wallet"] < self.amount:
+            return await interaction.response.send_message("❌ Brak środków w portfelu!", ephemeral=True)
+
+        # Pobranie stawki i zapisanie danych
+        user["wallet"] -= self.amount
+        save_data(data)
+
+        symbols = ["🍎", "🍋", "🍒", "💎", "🔔", "⭐"]
+        
+        # --- ANIMACJA ---
+        for i in range(3):
+            # Losujemy tymczasowe symbole dla efektu "kręcenia"
+            temp_slots = [random.choice(symbols) for _ in range(3)]
+            roll_emb = discord.Embed(
+                title="🎰 Maszyna Losująca...",
+                description=f"## [ {temp_slots[0]} | {temp_slots[1]} | {temp_slots[2]} ]",
+                color=0x3498db
+            )
+            roll_emb.set_footer(text="Trwa losowanie... 🎲")
+            
+            if i == 0:
+                await interaction.response.edit_message(embed=roll_emb, view=self)
+            else:
+                await interaction.followup.edit_message(message_id=interaction.message.id, embed=roll_emb, view=self)
+            
+            await asyncio.sleep(0.7) # Czas między klatkami animacji
+
+        # --- WYNIK KOŃCOWY ---
+        final = [random.choice(symbols) for _ in range(3)]
+        
+        # Logika wygranej
+        if final[0] == final[1] == final[2]:
+            win = self.amount * 5 # Jackpot (3 takie same)
+            res_msg = f"🎰 **JACKPOT!** Wygrałeś **{win} 💰**"
+            col = 0xf1c40f # Złoty
+        elif len(set(final)) == 2:
+            win = int(self.amount * 1.5) # Para (2 takie same)
+            res_msg = f"✅ **PARA!** Wygrałeś **{win} 💰**"
+            col = 0x2ecc71 # Zielony
+        else:
+            win = 0 # Przegrana
+            res_msg = f"❌ **PUDŁO!** Straciłeś **{self.amount} 💰**"
+            col = 0xe74c3c # Czerwony
+
+        user["wallet"] += win
+        save_data(data)
+        
+        end_emb = discord.Embed(
+            title="🎰 Wynik Slots",
+            description=f"{interaction.user.mention}\n## [ {final[0]} | {final[1]} | {final[2]} ]\n\n{res_msg}",
+            color=col
+        )
+        end_emb.add_field(name="Portfel", value=f"{user['wallet']} 💰")
+        
+        # Wyłączamy przycisk po zakończeniu, żeby nie spamować (opcjonalnie)
+        self.clear_items() 
+        await interaction.followup.edit_message(message_id=interaction.message.id, embed=end_emb, view=self)
+
+        # === DODAJ TO NA GÓRĘ PLIKU (NAD KOMENDĘ !SHOP) ===
+
+class ShopView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.select(
+        placeholder="🛒 Wybierz co chcesz kupić...",
+        options=[
+            discord.SelectOption(label="Asystentka", description="Daily 3000 | +8% | 20k", emoji="📁"),
+            discord.SelectOption(label="Korposzczur", description="Daily 6000 | +10% | 50k", emoji="🐭"),
+            discord.SelectOption(label="Menedżerka", description="Daily 9000 | +13% | 80k", emoji="👑"),
+            discord.SelectOption(label="Rękawice", description="+50% work | 600", emoji="🧤"),
+            discord.SelectOption(label="Pierścień", description="+25% coinflip | 800", emoji="💍"),
+        ]
+    )
+    async def select_callback(self, interaction: discord.Interaction, select):
+        choice = select.values[0]
+        if not isinstance(interaction.user, discord.Member):
+            return await interaction.response.send_message("❌ Komenda działa tylko na serwerze!", ephemeral=True)
+        u = get_user(interaction.user.id)
+
+        prices = {
+            "Asystentka": 20000,
+            "Korposzczur": 50000,
+            "Menedżerka": 80000,
+            "Rękawice": 600,
+            "Pierścień": 800
+        }
+
+        price = prices[choice]
+
+        if u["wallet"] < price:
+            return await interaction.response.send_message("❌ Nie stać Cię!", ephemeral=True)
+
+        # === LOGIKA DLA RANG (Asystentka, Korposzczur, Menedżerka) ===
+        if choice in ["Asystentka", "Korposzczur", "Menedżerka"]:
+            if not interaction.guild:
+                return await interaction.response.send_message("❌ Komenda działa tylko na serwerze!", ephemeral=True)
+            
+            role = discord.utils.get(interaction.guild.roles, name=choice)
+            if not role:
+                return await interaction.response.send_message(f"❌ Rola **{choice}** nie istnieje na serwerze!", ephemeral=True)
+
+            if role in interaction.user.roles:
+                return await interaction.response.send_message("❌ Masz już tę rangę!", ephemeral=True)
+
+            await interaction.user.add_roles(role)
+            u["wallet"] -= price
+            save_data(data) # Upewnij się, że Twoja zmienna to economy_data
+
+            return await interaction.response.send_message(f"✅ Kupiono rangę **{choice}**!", ephemeral=True)
+
+        # === LOGIKA DLA BOOSTERY / PRZEDMIOTY (Rękawice, Pierścień) ===
+        if "inventory" not in u:
+            u["inventory"] = {}
+
+        u["inventory"][choice] = time.time() + 600
+        u["wallet"] -= price
+        save_data(data)
+
+        await interaction.response.send_message(f"✅ Kupiono **{choice}** na 10 minut!", ephemeral=True)
+
+
+# ================= KOMENDY =================
+
+# --- KOMENDA WYWOŁUJĄCA ---
+@bot.command(aliases=["bj"])
+async def blackjack(ctx, amount: str): # Zmienione na str, by przyjąć "all"
+    if ctx.channel.id != EKONOMIA_CHANNEL_ID:
+        return await ctx.send(f"❌ Tej komendy możesz używać tylko na kanale <#{EKONOMIA_CHANNEL_ID}>!", delete_after=5)
+    u = get_user(ctx.author.id)
+    
+    # Obsługa "all" lub konkretnej kwoty
+    if amount.lower() == "all":
+        amt = u["wallet"]
+    else:
+        try:
+            amt = int(amount)
+        except ValueError:
+            return await ctx.send(f"❌ {ctx.author.mention}, podaj poprawną kwotę lub wpisz `!bj all`!")
+
+    # Walidacja stawki
+    if amt < 10:
+        return await ctx.send(f"❌ {ctx.author.mention}, minimalna stawka to **10 💰**!")
+    
+    if u["wallet"] < amt:
+        return await ctx.send(f"❌ {ctx.author.mention}, nie masz tyle gotówki w portfelu!")
+
+    # Pobranie stawki przed rozpoczęciem gry
+    u["wallet"] -= amt
+    save_data(data)
+
+    # Uruchomienie widoku gry
+    view = BlackjackView(ctx, amt, u)
+    await ctx.send(embed=view.create_embed(), view=view)
+
+@bot.event
+async def on_ready():
+    synced = await bot.tree.sync()
+    print(f"✅ Bot gotowy: {bot.user}")
+    print(f"✅ Zsynchronizowano {len(synced)} komend")
+
+@bot.command(aliases=["bal"])
+async def portfel(ctx, member: Optional[discord.Member] = None):
+    if ctx.channel.id != EKONOMIA_CHANNEL_ID:
+        return await ctx.send(f"❌ Tej komendy możesz używać tylko na kanale <#{EKONOMIA_CHANNEL_ID}>!", delete_after=5)
+    t = member or ctx.author
+    u = get_user(t.id)
+    emb = discord.Embed(title=f"💰 Portfel: {t.name}", description=f"{t.mention}", color=0x00ffcc)
+    emb.add_field(name="Portfel", value=f"{u['wallet']} 💰")
+    emb.add_field(name="Bank", value=f"{u['bank']} 🏦")
+    await ctx.send(embed=emb)
+
+@bot.command()
+@cooldown(1, 300, BucketType.user) # 5 minut cooldownu
+async def work(ctx):
+    if ctx.channel.id != EKONOMIA_CHANNEL_ID:
+        return await ctx.send(f"❌ Tej komendy możesz używać tylko na kanale <#{EKONOMIA_CHANNEL_ID}>!", delete_after=5)
+    u = get_user(ctx.author.id)
+    
+    # Podstawowa zapłata
+    base_gain = random.randint(50, 150)
+    
+    # Logika boosterów (Rękawice +50%)
+    bonus_text = ""
+    if "🧤 Rękawice" in u.get("inventory", {}) and time.time() < u["inventory"]["🧤 Rękawice"]:
+        bonus = int(base_gain * 0.5)
+        base_gain += bonus
+        bonus_text = f" (w tym **+{bonus}** za 🧤)"
+
+    # Lista zabawnych opisów prac
+    jobs = [
+        "Pracowałeś jako tester materacy.",
+        "Programowałeś bota na Discordzie przez całą noc.",
+        "Sprzedawałeś lemoniadę na osiedlu.",
+        "Pomagałeś sąsiadowi w ogrodzie.",
+        "Pracowałeś na zmywaku w prestiżowej restauracji.",
+        "Znalazłeś kilka wartościowych przedmiotów na strychu.",
+        "Wyprowadzałeś psy na spacer."
+    ]
+    job_description = random.choice(jobs)
+
+    # Dodawanie kasy i XP
+    u["wallet"] += base_gain
+    u["xp"] = u.get("xp", 0) + 20 # Dodajemy 20 XP za każdą pracę
+    save_data(data)
+
+    # Tworzenie ładnego embeda
+    emb = discord.Embed(
+        title="⚒️ Praca zakończona!",
+        description=f"{ctx.author.mention}, {job_description}",
+        color=0x3498db
+    )
+    
+    emb.add_field(name="💰 Zarobek", value=f"**{base_gain} 💰**{bonus_text}", inline=True)
+    emb.add_field(name="✨ Doświadczenie", value="**+20 XP**", inline=True)
+    
+    # Sprawdzanie postępu poziomu
+    xp_needed = u.get("level", 1) * 100
+    emb.set_footer(text=f"Twój postęp: {u['xp']}/{xp_needed} XP do następnego poziomu")
+    
+    await ctx.send(embed=emb)
+
+@work.error
+async def work_error(ctx, error):
+    if ctx.channel.id != EKONOMIA_CHANNEL_ID:
+        return await ctx.send(f"❌ Tej komendy możesz używać tylko na kanale <#{EKONOMIA_CHANNEL_ID}>!", delete_after=5)
+    if isinstance(error, commands.CommandOnCooldown):
+        seconds = int(error.retry_after)
+        m, s = divmod(seconds, 60)
+        emb = discord.Embed(
+            title="⏳ Chwila przerwy!",
+            description=f"{ctx.author.mention}, jesteś zmęczony. Odpocznij jeszcze **{m}m {s}s**.",
+            color=0xe74c3c
+        )
+        await ctx.send(embed=emb)
+
+@bot.command()
+@cooldown(1, 86400, BucketType.user)
+async def daily(ctx):
+    if ctx.channel.id != EKONOMIA_CHANNEL_ID:
+        return await ctx.send(f"❌ Tej komendy możesz używać tylko na kanale <#{EKONOMIA_CHANNEL_ID}>!", delete_after=5)
+    u = get_user(ctx.author.id)
+    user_roles = [role.name for role in ctx.author.roles]
+    
+    # Podstawa dla każdego
+    reward = 500 
+    role_name = "Brak"
+
+    # Logika stawek, które podałaś
+    if "Menedżerka" in user_roles:
+        reward = 9000
+        role_name = "Menedżerka"
+    elif "Korposzczur" in user_roles:
+        reward = 6000
+        role_name = "Korposzczur"
+    elif "Asystentka" in user_roles:
+        reward = 3000
+        role_name = "Asystentka"
+
+    u["wallet"] += reward
+    save_data(data)
+
+    emb = discord.Embed(
+        title="📅 Bonus Dzienny",
+        description=f"{ctx.author.mention}, odebrałeś nagrodę za rangę **{role_name}**!",
+        color=0x2ecc71
+    )
+    emb.add_field(name="💰 Otrzymano", value=f"**{reward:,} 💰**")
+    emb.set_footer(text="Wpadnij jutro po kolejną wypłatę!")
+    await ctx.send(embed=emb)
+
+@bot.command()
+async def dep(ctx, amount: str):
+    if ctx.channel.id != EKONOMIA_CHANNEL_ID:
+        return await ctx.send(f"❌ Tej komendy możesz używać tylko na kanale <#{EKONOMIA_CHANNEL_ID}>!", delete_after=5)
+    u = get_user(ctx.author.id)
+    
+    # Obsługa "all" lub kwoty
+    if amount.lower() == "all":
+        amt = u["wallet"]
+    else:
+        try:
+            amt = int(amount)
+        except ValueError:
+            return await ctx.send(f"❌ {ctx.author.mention}, podaj poprawną liczbę lub `all`!")
+
+    # Walidacja
+    if amt <= 0:
+        return await ctx.send(f"❌ {ctx.author.mention}, nie możesz wpłacić ujemnej kwoty!")
+    if u["wallet"] < amt:
+        return await ctx.send(f"❌ {ctx.author.mention}, nie masz tyle gotówki w portfelu!")
+
+    # Logika bankowa
+    u["wallet"] -= amt
+    u["bank"] += amt
+    save_data(data)
+
+    # Tworzenie bezpiecznego embeda
+    emb = discord.Embed(
+        title="🏦 Depozyt Bankowy",
+        description=f"Pomyślnie zabezpieczono Twoje środki w banku.",
+        color=0x3498db # Niebieski kolor bankowości
+    )
+    
+    emb.add_field(name="📥 Wpłacono", value=f"**{amt} 💰**", inline=True)
+    emb.add_field(name="🔒 Status Portfela", value=f"{u['wallet']} 💰", inline=True)
+    emb.add_field(name="🏛️ Całkowite Oszczędności", value=f"**{u['bank']} 🏦**", inline=False)
+    
+    emb.set_footer(text="Twoje pieniądze są bezpieczne przed kradzieżą (!rob)")
+    emb.set_author(name=ctx.author.display_name, icon_url=ctx.author.display_avatar.url)
+    
+    await ctx.send(embed=emb)
+
+@bot.command(name="with")
+async def with_cmd(ctx, amount: str):
+    if ctx.channel.id != EKONOMIA_CHANNEL_ID:
+        return await ctx.send(f"❌ Tej komendy możesz używać tylko na kanale <#{EKONOMIA_CHANNEL_ID}>!", delete_after=5)
+    u = get_user(ctx.author.id)
+    
+    # Obsługa "all" lub kwoty
+    if amount.lower() == "all":
+        amt = u["bank"]
+    else:
+        try:
+            amt = int(amount)
+        except ValueError:
+            return await ctx.send(f"❌ {ctx.author.mention}, podaj poprawną liczbę lub `all`!")
+
+    # Walidacja
+    if amt <= 0:
+        return await ctx.send(f"❌ {ctx.author.mention}, nie możesz wypłacić ujemnej kwoty!")
+    if u["bank"] < amt:
+        return await ctx.send(f"❌ {ctx.author.mention}, nie masz tyle środków w banku!")
+
+    # Logika bankowa
+    u["bank"] -= amt
+    u["wallet"] += amt
+    save_data(data)
+
+    # Tworzenie estetycznego embeda wypłaty
+    emb = discord.Embed(
+        title="🏛️ Bank - Wypłata Środków",
+        description=f"Środki zostały przelane z Twojego sejfu do portfela.",
+        color=0x9b59b6 # Fioletowy kolor dla odróżnienia od wpłaty
+    )
+    
+    emb.add_field(name="📤 Wypłacono", value=f"**{amt} 💰**", inline=True)
+    emb.add_field(name="🏛️ Pozostało w banku", value=f"{u['bank']} 🏦", inline=True)
+    emb.add_field(name="👛 Aktualnie w portfelu", value=f"**{u['wallet']} 💰**", inline=False)
+    
+    emb.set_footer(text="Uwaga: Pieniądze w portfelu mogą zostać skradzione (!rob)!")
+    emb.set_author(name=ctx.author.display_name, icon_url=ctx.author.display_avatar.url)
+    
+    await ctx.send(embed=emb)
+
+@bot.command()
+@cooldown(1, 21600, BucketType.user) # 6 godzin cooldownu
+async def rob(ctx, member: discord.Member):
+    if ctx.channel.id != EKONOMIA_CHANNEL_ID:
+        return await ctx.send(f"❌ Tej komendy możesz używać tylko na kanale <#{EKONOMIA_CHANNEL_ID}>!", delete_after=5)
+    # Zapobieganie okradaniu samego siebie
+    if member.id == ctx.author.id:
+        ctx.command.reset_cooldown(ctx)
+        return await ctx.send(f"❌ {ctx.author.mention}, nie możesz okraść samego siebie! Trochę to bez sensu, prawda?")
+
+    u, t = get_user(ctx.author.id), get_user(member.id)
+    
+    # Sprawdzenie, czy ofiara ma minimum 200 monet w portfelu
+    if t["wallet"] < 200: 
+        ctx.command.reset_cooldown(ctx)
+        return await ctx.send(f"❌ {ctx.author.mention}, {member.display_name} jest zbyt biedny, by go okradać. Znajdź bogatszy cel!")
+    
+    # Losowanie szansy (40% na sukces)
+    chance = random.randint(1, 100)
+    
+    if chance <= 40:
+        # SUKCES
+        stolen = random.randint(100, int(t["wallet"] * 0.4)) # Kradnie od 100 do 40% portfela
+        u["wallet"] += stolen
+        t["wallet"] -= stolen
+        
+        emb = discord.Embed(
+            title="🥷 Udany Napad!",
+            description=f"{ctx.author.mention} zakradł się do portfela {member.mention}!",
+            color=0x2ecc71 # Zielony
+        )
+        emb.add_field(name="💰 Łup", value=f"**{stolen} 💰**", inline=True)
+        emb.add_field(name="👛 Twój portfel", value=f"{u['wallet']} 💰", inline=True)
+        emb.set_footer(text="Czysta robota! Nikt nic nie widział.")
+        emb.set_thumbnail(url="https://i.imgur.com/vH97Z1A.png") # Ikona worka ze złotem
+    else:
+        # PORAŻKA
+        fine = 400
+        u["wallet"] = max(0, u["wallet"] - fine)
+        
+        emb = discord.Embed(
+            title="🚔 Złapany na gorącym uczynku!",
+            description=f"{ctx.author.mention} próbował okraść {member.mention}, ale włączył się alarm!",
+            color=0xe74c3c # Czerwony
+        )
+        emb.add_field(name="💸 Kara", value=f"**{fine} 💰** grzywny", inline=True)
+        emb.add_field(name="👛 Pozostało", value=f"{u['wallet']} 💰", inline=True)
+        emb.set_footer(text="Następnym razem bądź ostrożniejszy...")
+        emb.set_thumbnail(url="https://i.imgur.com/B9426yI.png") # Ikona policyjnych syren
+
+    save_data(data)
+    emb.timestamp = discord.utils.utcnow()
+    await ctx.send(content=f"{ctx.author.mention} vs {member.mention}", embed=emb)
+
+@bot.command(aliases=["cf"])
+@cooldown(1, 5, BucketType.user)
+async def coinflip(ctx, amount: int, choice: str):
+    if ctx.channel.id != EKONOMIA_CHANNEL_ID:
+        return await ctx.send(f"❌ Tej komendy możesz używać tylko na kanale <#{EKONOMIA_CHANNEL_ID}>!", delete_after=5)
+    u = get_user(ctx.author.id)
+    if amount <= 0 or u["wallet"] < amount: return await ctx.send(f"❌ {ctx.author.mention}, brak kasy!")
+    side = random.choice(["o", "r"])
+    win = choice.lower().startswith(side)
+    if win:
+        prize = int(amount * 1.25) if check_item(ctx.author.id, "💍 Pierścień") else amount
+        u["wallet"] += prize
+        res = f"Wygrałeś **{prize} 💰**!"
+    else:
+        u["wallet"] -= amount
+        res = f"Przegrałeś **{amount} 💰**."
+    save_data(data)
+    await ctx.send(embed=discord.Embed(title="🪙 Coinflip", description=f"{ctx.author.mention}\nWypadło: {side}\n{res}", color=0x2ecc71 if win else 0xe74c3c))
+
+@bot.command()
+@cooldown(1, 1800, BucketType.user) # 30 minut cooldownu
+async def crime(ctx):
+    if ctx.channel.id != EKONOMIA_CHANNEL_ID:
+        return await ctx.send(f"❌ Tej komendy możesz używać tylko na kanale <#{EKONOMIA_CHANNEL_ID}>!", delete_after=5)
+    u = get_user(ctx.author.id)
+    user_roles = [role.name for role in ctx.author.roles]
+    
+    # RYZYKO: 45% sukcesu, 55% szansy na stratę (delikatnie więcej niż połowa)
+    success = random.choices([True, False], weights=[45, 55])[0]
+    
+    if success:
+        # BARDZO DUŻE NAGRODY: od 4,000 do 10,000 💰
+        base_gain = random.randint(4000, 10000)
+        
+        # Obliczanie Twoich bonusów procentowych
+        bonus_pct = 0
+        if "Menedżerka" in user_roles: bonus_pct = 0.13
+        elif "Korposzczur" in user_roles: bonus_pct = 0.10
+        elif "Asystentka" in user_roles: bonus_pct = 0.08
+        
+        bonus_amount = int(base_gain * bonus_pct)
+        total_gain = base_gain + bonus_amount
+        
+        u["wallet"] += total_gain
+        
+        scenarios = [
+            "Włamałeś się do skarbca lokalnego banku i wyniosłeś torby pełne gotówki! 🏦",
+            "Zuchwały napad na konwój z diamentami zakończył się sukcesem! 💎",
+            "Zhakowałeś giełdę kryptowalut i przelałeś środki na swój portfel. 💻",
+            "Obrabowałeś podziemne kasyno. Nikt Cię nie zatrzymał! 🎰"
+        ]
+        
+        emb = discord.Embed(
+            title="🎭 Wielki Skok Zakończony!",
+            description=f"{ctx.author.mention}, {random.choice(scenarios)}",
+            color=0xe67e22 # Pomarańczowy/Złoty
+        )
+        emb.add_field(name="💰 Łup podstawowy", value=f"{base_gain:,} 💰", inline=True)
+        if bonus_amount > 0:
+            emb.add_field(name="📈 Bonus rangi", value=f"+{bonus_amount:,} 💰", inline=True)
+        emb.add_field(name="🔥 Łączny zysk", value=f"**{total_gain:,} 💰**", inline=False)
+        emb.set_footer(text="To był skok stulecia!")
+
+    else:
+        # BOLESNE STRATY: od 3,000 do 6,000 💰
+        loss = random.randint(3000, 6000)
+        u["wallet"] -= loss
+        if u["wallet"] < 0: u["wallet"] = 0
+        
+        fails = [
+            "Wpadłeś w zasadzkę antyterrorystów! Grzywna jest ogromna. 🚔",
+            "Alarm uruchomił się w najgorszym momencie. Porzuciłeś łup i uciekałeś, tracąc własną kasę. 🚨",
+            "Twój informator Cię wystawił. Musiałeś zapłacić za wolność. 🐀",
+            "Kamera uchwyciła Twoją twarz. Policja skonfiskowała Twoje oszczędności. 👮"
+        ]
+        
+        emb = discord.Embed(
+            title="🚔 Całkowita klęska!",
+            description=f"{ctx.author.mention}, {random.choice(fails)}",
+            color=0x2c3e50 # Bardzo ciemny kolor
+        )
+        emb.add_field(name="💸 Koszty wpadki", value=f"**-{loss:,} 💰**", inline=True)
+        emb.set_footer(text="Więzienie było blisko... lepiej wpłać resztę do banku!")
+
+    emb.timestamp = discord.utils.utcnow()
+    save_data(data)
+    await ctx.send(embed=emb)
+
+@bot.command()
+@cooldown(1, 1200, BucketType.user)
+async def slut(ctx):
+    if ctx.channel.id != EKONOMIA_CHANNEL_ID:
+        return await ctx.send(f"❌ Tej komendy możesz używać tylko na kanale <#{EKONOMIA_CHANNEL_ID}>!", delete_after=5)
+    u = get_user(ctx.author.id)
+    user_roles = [role.name for role in ctx.author.roles]
+    
+    # Szansa na sukces (65%)
+    success = random.choices([True, False], weights=[65, 35])[0]
+    
+    if success:
+        # ZWIĘKSZONE NAGRODY: od 1,500 do 4,500 💰
+        base_gain = random.randint(1500, 4500)
+        
+        # Obliczanie bonusu procentowego z Twoich nowych stawek
+        bonus_pct = 0
+        if "Menedżerka" in user_roles: bonus_pct = 0.13
+        elif "Korposzczur" in user_roles: bonus_pct = 0.10
+        elif "Asystentka" in user_roles: bonus_pct = 0.08
+        
+        bonus_amount = int(base_gain * bonus_pct)
+        total_gain = base_gain + bonus_amount
+        
+        u["wallet"] += total_gain
+        
+        actions = [
+            "Znalazłeś bardzo hojnego sponsora w VIP-roomie. ✨",
+            "Ktoś zapłacił fortunę za Twoje towarzystwo na luksusowym jachcie. 🥂",
+            "Dostałeś rekordowy napiwek od tajemniczego biznesmena. 💼",
+            "Twoja nocka była tak udana, że klienci ustawiali się w kolejce. 💋"
+        ]
+        
+        emb = discord.Embed(
+            title="💋 Luksusowa Nocka!",
+            description=f"{ctx.author.mention}, {random.choice(actions)}",
+            color=0xff00ff
+        )
+        emb.add_field(name="💰 Zarobek podstawowy", value=f"{base_gain:,} 💰", inline=True)
+        if bonus_amount > 0:
+            emb.add_field(name="📈 Bonus rangi", value=f"+{bonus_amount:,} 💰", inline=True)
+        emb.add_field(name="✅ Suma", value=f"**{total_gain:,} 💰**", inline=False)
+
+    else:
+        # ZWIĘKSZONE STRATY przy porażce: od 1,000 do 2,500 💰
+        loss = random.randint(1000, 2500)
+        u["wallet"] -= loss
+        if u["wallet"] < 0: u["wallet"] = 0
+        
+        emb = discord.Embed(
+            title="💔 Fatalny błąd!",
+            description=f"{ctx.author.mention}, klient okazał się oszustem i Cię okradł!",
+            color=0x992d22
+        )
+        emb.add_field(name="💸 Strata", value=f"**-{loss:,} 💰**", inline=True)
+        emb.set_footer(text="Uważaj na siebie, ulica bywa brutalna.")
+
+    emb.timestamp = discord.utils.utcnow()
+    save_data(data)
+    await ctx.send(embed=emb)
+
+@crime.error
+@slut.error
+async def illegal_error(ctx, error):
+    # TA LINIA MUSI BYĆ PRZESUNIĘTA W PRAWO (WCIĘCIE)
+    if isinstance(error, commands.CommandOnCooldown):
+        # TA LINIA RÓWNIEŻ
+        m, s = divmod(int(error.retry_after), 60)
+        emb = discord.Embed(
+            title="⏳ Odczekaj chwilę!",
+            description=f"Musisz poczekać jeszcze **{m}m {s}s**, zanim spróbujesz ponownie.",
+            color=0xf1c40f
+        )
+        await ctx.send(embed=emb)
+
+
+@bot.command()
+async def top(ctx):
+    if ctx.channel.id != EKONOMIA_CHANNEL_ID:
+        return await ctx.send(f"❌ Tej komendy możesz używać tylko na kanale <#{EKONOMIA_CHANNEL_ID}>!", delete_after=5)
+    # Pobieramy dane i sortujemy według sumy (portfel + bank)
+    leaderboard = sorted(
+        data.items(), 
+        key=lambda x: x[1].get("wallet", 0) + x[1].get("bank", 0), 
+        reverse=True
+    )
+    
+    embed = discord.Embed(
+        title="🏆 Ranking Najbogatszych Graczy",
+        description="Oto lista osób, które zgromadziły największy majątek na serwerze!",
+        color=0xf1c40f # Złoty kolor
+    )
+
+    # === LINIA embed.set_thumbnail ZOSTALA USUNIETA ===
+
+    txt = ""
+    for i, (uid, stats) in enumerate(leaderboard[:10]):
+        total = stats.get("wallet", 0) + stats.get("bank", 0)
+        
+        # Specjalne ikony dla podium
+        if i == 0:
+            rank_icon = "🥇"
+        elif i == 1:
+            rank_icon = "🥈"
+        elif i == 2:
+            rank_icon = "🥉"
+        else:
+            rank_icon = f"**#{i+1}**"
+
+        txt += f"{rank_icon} <@{uid}> — **{total:,} 💰**\n"
+
+    if not txt:
+        txt = "Ranking jest jeszcze pusty!"
+
+    embed.add_field(name="Najlepsza dziesiątka:", value=txt, inline=False)
+    
+    # Informacja o miejscu autora
+    user_rank = "Poza Top 10"
+    for i, (uid, stats) in enumerate(leaderboard):
+        if uid == str(ctx.author.id):
+            user_rank = f"#{i+1}"
+            break
+            
+    u_data = get_user(ctx.author.id)
+    u_total = u_data.get("wallet", 0) + u_data.get("bank", 0)
+    
+    embed.add_field(
+        name="Twoja pozycja:", 
+        value=f"Ranking: **{user_rank}**\nTwój majątek: **{u_total:,} 💰**", 
+        inline=False
+    )
+
+    embed.set_footer(text="Pieniądze w banku również wliczają się do rankingu!")
+    embed.timestamp = discord.utils.utcnow()
+
+    await ctx.send(embed=embed)
+
+@bot.command()
+async def shop(ctx):
+    if ctx.channel.id != EKONOMIA_CHANNEL_ID:
+        return await ctx.send(f"❌ Tej komendy możesz używać tylko na kanale <#{EKONOMIA_CHANNEL_ID}>!", delete_after=5)
+    emb = discord.Embed(
+        title="🛒 Sklep Ekonomii",
+        description=f"{ctx.author.mention}, wybierz przedmiot poniżej:",
+        color=0x5865f2
+    )
+
+    emb.add_field(
+        name="👑 Rangi",
+        value="📁 Asystentka — 20k\n🐭 Korposzczur — 50k\n👑 Menedżerka — 80k",
+        inline=False
+    )
+
+    emb.add_field(
+        name="⚡ Boostery (10 min)",
+        value="🧤 Rękawice — 600\n💍 Pierścień — 800",
+        inline=False
+    )
+
+    emb.set_footer(text="Kliknij menu poniżej, aby kupić")
+
+    await ctx.send(embed=emb, view=ShopView())
+
+@bot.command(aliases=["inv", "plecak"])
+async def inventory(ctx):
+    if ctx.channel.id != EKONOMIA_CHANNEL_ID:
+        return await ctx.send(f"❌ Tej komendy możesz używać tylko na kanale <#{EKONOMIA_CHANNEL_ID}>!", delete_after=5)
+    u = get_user(ctx.author.id)
+    now = time.time()
+    
+    emb = discord.Embed(
+        title=f"🎒 Ekwipunek: {ctx.author.display_name}",
+        description="Tutaj znajdziesz swoje aktywne wzmocnienia i przedmioty.",
+        color=0x9b59b6 # Elegancki fiolet
+    )
+    
+    # === LINIA emb.set_thumbnail ZOSTALA USUNIETA ===
+
+    # Logika sprawdzania boosterów
+    boosters = []
+    # Sprawdzamy czy inventory to słownik (nowy format)
+    if isinstance(u.get("inventory", {}), dict):
+        for name, expiry in u["inventory"].items():
+            if now < expiry:
+                rem = int(expiry - now)
+                m, s = divmod(rem, 60)
+                
+                # Dodajemy małą wizualizację czasu (zegarek)
+                boosters.append(f"**{name}**\n⏳ Pozostało: `{m}m {s}s`")
+    
+    if boosters:
+        emb.add_field(
+            name="⚡ Aktywne Boostery (10 min)", 
+            value="\n".join(boosters), 
+            inline=False
+        )
+    else:
+        emb.add_field(
+            name="⚡ Aktywne Boostery", 
+            value="*Brak aktywnych wzmocnień. Kup je w `!shop`!*", 
+            inline=False
+        )
+
+    # Statystyki pomocnicze na dole
+    total_money = u['wallet'] + u.get('bank', 0)
+    emb.add_field(name="💰 Portfel", value=f"{u['wallet']} 💰", inline=True)
+    emb.add_field(name="🏦 Bank", value=f"{u.get('bank', 0)} 🏦", inline=True)
+
+    emb.set_footer(text=f"Łączny majątek: {total_money:,} 💰")
+    emb.timestamp = discord.utils.utcnow()
+
+    await ctx.send(embed=emb)
+
+@bot.command(aliases=["lvl", "staty"])
+async def level(ctx, member: Optional[discord.Member] = None):
+    if ctx.channel.id != EKONOMIA_CHANNEL_ID:
+        return await ctx.send(f"❌ Tej komendy możesz używać tylko na kanale <#{EKONOMIA_CHANNEL_ID}>!", delete_after=5)
+    target = member or ctx.author
+    u = get_user(target.id)
+    
+    xp = u.get("xp", 0)
+    lvl = u.get("level", 1)
+    xp_needed = lvl * 100 # Przykładowy przelicznik: 100 XP na każdy poziom
+    
+    # Tworzenie paska postępu (10 kwadracików)
+    progress = int((xp / xp_needed) * 10)
+    bar = "🟦" * progress + "⬜" * (10 - progress)
+    percent = int((xp / xp_needed) * 100)
+
+    emb = discord.Embed(
+        title=f"📊 Profil Użytkownika: {target.display_name}",
+        color=0x3498db
+    )
+    
+    emb.set_thumbnail(url=target.display_avatar.url)
+    
+    emb.add_field(name="⭐ Poziom", value=f"**{lvl}**", inline=True)
+    emb.add_field(name="✨ Doświadczenie", value=f"**{xp}** / {xp_needed} XP", inline=True)
+    
+    emb.add_field(
+        name=f"📈 Postęp do poziomu {lvl + 1}", 
+        value=f"{bar} **{percent}%**", 
+        inline=False
+    )
+
+    # Dodatkowa sekcja z majątkiem w pigułce
+    total_money = u['wallet'] + u.get('bank', 0)
+    emb.add_field(name="💰 Łączny Majątek", value=f"{total_money} 💰", inline=False)
+
+    # Sprawdzanie czy użytkownik ma jakieś aktywne rangi/przedmioty
+    active_boosters = [n for n, e in u.get("inventory", {}).items() if time.time() < e]
+    if active_boosters:
+        emb.add_field(name="⚡ Aktywne Boostery", value=", ".join(active_boosters), inline=False)
+
+    emb.set_footer(text=f"ID: {target.id}")
+    emb.timestamp = discord.utils.utcnow()
+
+    await ctx.send(embed=emb)
+
+@bot.command()
+async def pay(ctx, member: discord.Member, amount: str):
+    if ctx.channel.id != EKONOMIA_CHANNEL_ID:
+        return await ctx.send(f"❌ Tej komendy możesz używać tylko na kanale <#{EKONOMIA_CHANNEL_ID}>!", delete_after=5)
+
+    # Zapobieganie przelewom dla samego siebie
+    if member.id == ctx.author.id:
+        return await ctx.send(f"❌ {ctx.author.mention}, nie możesz przelać pieniędzy samemu sobie!")
+
+    u, t = get_user(ctx.author.id), get_user(member.id)
+    
+    # Obsługa "all" lub konkretnej kwoty
+    if amount.lower() == "all":
+        amt = u["wallet"]
+    else:
+        try:
+            amt = int(amount)
+        except ValueError:
+            return await ctx.send(f"❌ {ctx.author.mention}, podaj poprawną liczbę lub słowo `all`!")
+    
+    # Walidacja kwoty
+    if amt <= 0:
+        return await ctx.send(f"❌ {ctx.author.mention}, nie masz nic w portfelu, aby to przelać!")
+    
+    if u["wallet"] < amt:
+        return await ctx.send(f"❌ {ctx.author.mention}, nie masz wystarczająco dużo gotówki (posiadasz {u['wallet']} 💰)!")
+
+    # Realizacja transakcji
+    u["wallet"] -= amt
+    t["wallet"] += amt
+    save_data(data)
+
+    # Tworzenie ładnego embeda
+    emb = discord.Embed(
+        title="💸 Potwierdzenie Przelewu",
+        description=f"Transakcja przebiegła pomyślnie!",
+        color=0x2ecc71
+    )
+    
+    emb.add_field(name="Nadawca", value=ctx.author.mention, inline=True)
+    emb.add_field(name="Odbiorca", value=member.mention, inline=True)
+    emb.add_field(name="Kwota przelewu", value=f"**{amt} 💰**", inline=False)
+    
+    emb.add_field(name="Twój nowy stan konta", value=f"{u['wallet']} 💰", inline=True)
+    
+    emb.set_footer(text=f"ID Transakcji: {random.randint(100000, 999999)}")
+    emb.timestamp = discord.utils.utcnow()
+
+    await ctx.send(content=f"{member.mention}, otrzymałeś przelew od {ctx.author.mention}!", embed=emb)
+
+@bot.command()
+async def komendy(ctx):
+    if ctx.channel.id != EKONOMIA_CHANNEL_ID:
+        return await ctx.send(f"❌ Tej komendy możesz używać tylko na kanale <#{EKONOMIA_CHANNEL_ID}>!", delete_after=5)
+
+    embed = discord.Embed(
+        title="📜 Menu Pomocy - Lista Komend",
+        description=f"Witaj {ctx.author.mention}! Oto spis wszystkich dostępnych funkcji bota podzielony na kategorie:",
+        color=0x00ffcc
+    )
+    
+    embed.add_field(
+        name="💰 Zarabianie i Finanse", 
+        value="`!work` - Praca (co 5 min)\n"
+              "`!crime` - Przestępstwo (ryzyko straty, co 30 min)\n"
+              "`!slut` - Praca dorywcza (średnie ryzyko, co 20 min)\n"
+              "`!daily` - Bonus dzienny\n"
+              "`!bal` - Stan portfela i banku\n"
+              "`!pay [użytkownik] [kwota/all]` - Przelew", 
+        inline=False
+    )
+    
+    embed.add_field(
+        name="🏦 Bankowość", 
+        value="`!dep [kwota/all]` - Wpłata do banku\n`!with [kwota/all]` - Wypłata z banku", 
+        inline=False
+    )
+    
+    embed.add_field(
+        name="🎰 Hazard i Ryzyko", 
+        value="`!bj [stawka]` - **Blackjack (Oczko) 🔥**\n"
+              "`!slots [stawka]` - Automat do gier\n"
+              "`!cf [kwota] [o/r]` - Rzut monetą\n"
+              "`!rob [użytkownik]` - Kradzież (co 6h)", 
+        inline=False
+    )
+    
+    embed.add_field(
+        name="🛒 Sklep i Ekwipunek", 
+        value="`!shop` - Sklep z przedmiotami\n"
+              "`!inv` - Twój plecak i aktywne boostery\n"
+              "`!lvl` - Twój poziom, XP i statystyki", 
+        inline=False
+    )
+    
+    embed.add_field(
+        name="🏆 Inne", 
+        value="`!top` - Ranking 10 najbogatszych\n`!komendy` - Ta lista", 
+        inline=False
+    )
+
+    embed.set_footer(text=f"Wywołano przez: {ctx.author.name}", icon_url=ctx.author.display_avatar.url)
+    
+    await ctx.send(content=ctx.author.mention, embed=embed)
+@bot.command()
+async def slots(ctx, amount: int):
+    if ctx.channel.id != EKONOMIA_CHANNEL_ID:
+        return await ctx.send(f"❌ Tej komendy możesz używać tylko na kanale <#{EKONOMIA_CHANNEL_ID}>!", delete_after=5)
+
+    u = get_user(ctx.author.id)
+    if amount < 10:
+        return await ctx.send(f"❌ {ctx.author.mention}, minimalna stawka to **10 💰**!")
+    if u["wallet"] < amount:
+        return await ctx.send(f"❌ {ctx.author.mention}, nie masz tyle gotówki!")
+    
+    emb = discord.Embed(
+        title="🎰 Automat do Gier",
+        description=f"{ctx.author.mention}, obstawiasz **{amount} 💰**.\nKliknij przycisk poniżej, aby pociągnąć za dźwignię!",
+        color=0x9b59b6
+    )
+    await ctx.send(embed=emb, view=SlotsView(amount, ctx.author.id))
+
+@bot.command()
+@commands.has_permissions(administrator=True)
+async def test_eco(ctx):
+    user_roles = [role.name for role in ctx.author.roles]
+    
+    expected_daily = 500
+    expected_bonus = "0%"
+    
+    if "Menedżerka" in user_roles:
+        expected_daily = 9000
+        expected_bonus = "13%"
+    elif "Korposzczur" in user_roles:
+        expected_daily = 6000
+        expected_bonus = "10%"
+    elif "Asystentka" in user_roles:
+        expected_daily = 3000
+        expected_bonus = "8%"
+
+    emb = discord.Embed(title="🔍 Diagnostyka Nowych Stawek", color=0x3498db)
+    emb.add_field(name="Twoja Ranga", value=f"```{[r for r in user_roles if r in roles_config] or 'Brak'}```", inline=False)
+    emb.add_field(name="Nagroda Daily", value=f"**{expected_daily:,} 💰**", inline=True)
+    emb.add_field(name="Bonus do prac (%)", value=f"**{expected_bonus}**", inline=True)
+    
+    await ctx.send(embed=emb)
+
+@test_eco.error
+async def test_eco_error(ctx, error):
+    if isinstance(error, commands.MissingPermissions):
+        await ctx.send("❌ Ta komenda jest tylko dla Administratora!")
+@bot.event
+async def on_command_error(ctx, error):
+    if isinstance(error, commands.CommandOnCooldown):
+        h, rem = divmod(int(error.retry_after), 3600)
+        m, s = divmod(rem, 60)
+    await ctx.send( f"⏳ {ctx.author.mention}, poczekaj {h}h {m}m {s}s!")
+
+
+# ================= SEKCA MODERACYJNA (KOMENDY SLASH) ================
+
+@bot.tree.command(name="unwarn", description="Usuwa 1 punkt warna użytkownikowi (Dyskretnie)")
+@app_commands.checks.has_permissions(administrator=True)
+async def unwarn(
+    interaction: discord.Interaction,
+    member: discord.Member,
+    powod: str = "Brak powodu"):
+    user_id = str(member.id)
+
+    # Jeśli użytkownik nie jest w bazie, zainicjuj go
+    if user_id not in warn_system.data:
+        warn_system.data[user_id] = 0
+
+    # Odejmij 1 punkt (nie schodząc poniżej 0)
+    warn_system.data[user_id] = max(0, warn_system.data[user_id] - 1)
+    warn_system.save_warns()
+
+    total = warn_system.data[user_id]
+
+    emb = discord.Embed(
+        title="✅ Cofnięto ostrzeżenie",
+        color=0x2ecc71
+    )
+    emb.set_thumbnail(url=member.display_avatar.url)
+    emb.add_field(name="👤 Użytkownik", value=member.mention, inline=True)
+    emb.add_field(name="📉 Odjęto", value="**-1 pkt**", inline=True)
+    emb.add_field(name="📊 Aktualnie", value=f"**{total}/25 pkt**", inline=True)
+    emb.add_field(name="📦 Powód", value=f"{powod}", inline=False)
+    emb.set_footer(text="Ta wiadomość jest widoczna tylko dla Ciebie.")
+
+    # Kluczowe: ephemeral=True sprawia, że nikt inny nie widzi tej odpowiedzi
+    await interaction.response.send_message(embed=emb, ephemeral=True)
+
+@unwarn.error
+async def unwarn_error(interaction: discord.Interaction, error):
+    if isinstance(error, app_commands.MissingPermissions):
+        await interaction.response.send_message(
+            "❌ Nie masz uprawnień administratora!",
+            ephemeral=True
+        )
+
+@bot.tree.command(name="warn", description="Nadaje punkty karne użytkownikowi")
+@app_commands.checks.has_permissions(administrator=True)
+async def warn(interaction: discord.Interaction, member: discord.Member, punkty: int, powod: str = "Brak"):
+    try:
+        await warn_system.add_warn(interaction, member, punkty, powod)
+    except Exception as e:
+        print(f"Błąd w komendzie warn: {e}")
+        await interaction.response.send_message("Wystąpił błąd podczas nadawania warna.", ephemeral=True)
+
+@bot.tree.command(name="warns", description="Sprawdza kartotekę punktów karnych użytkownika")
+async def warns(interaction: discord.Interaction, member: Optional[discord.Member] = None):
+    if interaction.channel_id != WARNY_CHANNEL_ID:
+        return await interaction.response.send_message(
+            f"❌ Tę komendę można wpisać tylko na kanale <#{WARNY_CHANNEL_ID}>!", 
+            ephemeral=True
+        )
+    target = member or interaction.user
+    pts = warn_system.data.get(str(target.id), 0)
+    
+    emb = discord.Embed(title="📊 Kartoteka Ostrzeżeń", color=0xf1c40f)
+    emb.set_author(name=target.name, icon_url=target.display_avatar.url)
+    emb.add_field(name="Użytkownik", value=target.mention, inline=True)
+    emb.add_field(name="Suma punktów", value=f"**{pts}** / 25", inline=True)
+    emb.add_field(
+        name="ℹ️ Przypomnienie o karach", 
+        value="• **16 pkt**: Mute (24h)\n• **25 pkt**: Stały Ban", 
+        inline=False
+    )
+    await interaction.response.send_message(embed=emb)
+
+async def setup(bot):
+    await bot.add_cog(Warny(bot))
+
+    
+bot.run
